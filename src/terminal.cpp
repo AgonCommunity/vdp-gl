@@ -386,6 +386,7 @@ bool Terminal::begin(BaseDisplayController * displayController, int maxColumns, 
 
   // queue and task to consume input characters
   m_inputQueue = xQueueCreate(Terminal::inputQueueSize, sizeof(uint8_t));
+  m_charsConsumerTaskHandle = nullptr;
   xTaskCreate(&charsConsumerTask, "", Terminal::inputConsumerTaskStackSize, this, FABGLIB_CHARS_CONSUMER_TASK_PRIORITY, &m_charsConsumerTaskHandle);
 
   m_defaultBackgroundColor = Color::Black;
@@ -413,27 +414,39 @@ bool Terminal::begin(BaseDisplayController * displayController, int maxColumns, 
 
 void Terminal::end()
 {
+  // Ask our tasks to end, and wait until they have.
+  // They must end themselves: deleting them from here could leave a mutex locked, or delete a task that has already gone.
+  // Each task clears its handle as the very last thing it does with this object.
   m_endingState = true;
 
-  if (m_keyboardReaderTaskHandle) {
+  // Wake up charsConsumerTask. No need to wait for space, as if the queue is full then the task isn't waiting on it.
+  uint8_t b = 0;
+  xQueueSendToBack(m_inputQueue, &b, 0);
+
+  while (m_charsConsumerTaskHandle || m_keyboardReaderTaskHandle)
+    vTaskDelay(1);
+
+  if (m_blinkTimer) {
+    xTimerDelete(m_blinkTimer, portMAX_DELAY);
     #ifdef FABGL_EMULATED
-    m_keyboard->injectVirtualKey(VirtualKey::VK_ESCAPE, true, false);
+    m_blinkTimer = nullptr;
+    #else
+    // Timer deletion is asynchronous, and blinkTimerFunc may still be running.
+    // This call is run by the timer task after it has completed the deletion.
+    xTimerPendFunctionCall([](void * term, uint32_t) { ((Terminal*)term)->m_blinkTimer = nullptr; }, this, 0, portMAX_DELAY);
+    while (m_blinkTimer)
+      vTaskDelay(1);
     #endif
-    vTaskDelete(m_keyboardReaderTaskHandle);
   }
 
-  xTimerDelete(m_blinkTimer, portMAX_DELAY);
+  // Nothing can add primitives now, but those already queued point to m_glyphsBuffer, so execute them before freeing it
+  if (m_canvas)
+    m_canvas->waitCompletion(false);
+
+  // allow a primitive already being executed by the display controller to complete
+  vTaskDelay(10 / portTICK_PERIOD_MS);
 
   clearSavedCursorStates();
-
-  uint8_t b = 0;
-  xQueueSendToBack(m_inputQueue, &b, portMAX_DELAY);
-  while (uxQueueMessagesWaiting(m_inputQueue) > 0)
-    taskYIELD();
-  
-  vTaskDelete(m_charsConsumerTaskHandle);
-  
-  vTaskDelay(10 / portTICK_PERIOD_MS);
 
   vQueueDelete(m_inputQueue);
   m_inputQueue = nullptr;
@@ -458,8 +471,10 @@ void Terminal::end()
 #ifdef ARDUINO
 void Terminal::connectSerialPort(HardwareSerial & serialPort, bool autoXONXOFF)
 {
-  if (m_serialPort)
+  if (m_serialPort && m_keyboardReaderTaskHandle) {
     vTaskDelete(m_keyboardReaderTaskHandle);
+    m_keyboardReaderTaskHandle = nullptr;
+  }
   m_serialPort = &serialPort;
   m_flowControl = autoXONXOFF ? FlowControl::Software : FlowControl::None;
 
@@ -2403,7 +2418,9 @@ void Terminal::charsConsumerTask(void * pvParameters)
 
     term->consumeInputQueue();
   }
-  
+
+  // tells end() that this task has finished: "term" must not be used after this
+  term->m_charsConsumerTaskHandle = nullptr;
   taskExit();
 }
 
@@ -3574,7 +3591,7 @@ void Terminal::consumeOSC()
   #endif
 
   char prevChar = 0;
-  while (true) {
+  while (!m_endingState) {
     uint8_t c = getNextCode(false);
     #if FABGLIB_TERMINAL_DEBUG_REPORT_OSC_CONTENT
     logFmt("OSC: %02X  %s%c\n", (int)c, (c <= ASCII_SPC ? CTRLCHAR_TO_STR[(int)(c)] : ""), (c > ASCII_SPC ? c : ASCII_SPC));
@@ -4209,7 +4226,7 @@ void Terminal::consumeFabGLSeq()
     //    ... any character different than FABGLEXT_ENDCODE, and up to FABGLEXT_MAXSUBCMDLEN characters
     case FABGLEXT_USERSEQ:
     {
-      char usrseq[FABGLEXT_MAXSUBCMDLEN];
+      char usrseq[FABGLEXT_MAXSUBCMDLEN + 1];
       int count = 0;
       while (count < FABGLEXT_MAXSUBCMDLEN) {
         char c = extGetByteParam();
@@ -4624,11 +4641,14 @@ void Terminal::keyboardReaderTask(void * pvParameters)
     taskEmuCheck();
     #endif
 
-    if (!term->isActive())
-      vTaskSuspend(NULL);
+    // don't suspend or wait forever here, as we need to notice when the terminal is ending
+    if (!term->isActive()) {
+      vTaskDelay(10 / portTICK_PERIOD_MS);
+      continue;
+    }
 
     VirtualKeyItem item;
-    if (term->m_keyboard->getNextVirtualKey(&item)) {
+    if (term->m_keyboard->getNextVirtualKey(&item, 50)) {
 
       if (term->isActive()) {
 
@@ -4672,6 +4692,9 @@ void Terminal::keyboardReaderTask(void * pvParameters)
     }
 
   }
+
+  // tells end() that this task has finished: "term" must not be used after this
+  term->m_keyboardReaderTaskHandle = nullptr;
   taskExit();
 }
 
